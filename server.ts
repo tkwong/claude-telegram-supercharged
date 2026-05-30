@@ -1660,6 +1660,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           sentIds.length === 1
             ? `sent (id: ${sentIds[0]})`
             : `sent ${sentIds.length} parts (ids: ${sentIds.join(", ")})`;
+        // [PATCH-D] Reply hit Telegram — cancel typing loop.
+        stopTyping(chat_id);
+        // [PATCH-M] Reply hit Telegram — cancel inline-ack timer.
+        cancelInlineAck(chat_id);
         return { content: [{ type: "text", text: result }] };
       }
       case "react": {
@@ -2926,6 +2930,9 @@ function flushBatch(chatId: string): void {
       },
     },
   });
+
+  // [PATCH-M] Arm inline-ack — fires if Claude doesn't call reply() in time.
+  armInlineAck(chatId);
 }
 
 async function handleInbound(
@@ -2972,6 +2979,78 @@ async function handleInbound(
   await deliverMessage(ctx, inboundText, downloadMedia, result.access);
 }
 
+// [PATCH-D] Persistent typing indicator. Telegram's typing animation lasts
+// ~5s; loop sendChatAction every 4s until reply or TYPING_MAX_MS safety stop.
+const TYPING_INTERVAL_MS = 4_000;
+const TYPING_MAX_MS = (Number(process.env.TELEGRAM_TYPING_MAX_SEC) || 90) * 1000;
+const typingTimers = new Map<string, { interval: ReturnType<typeof setInterval>; deadline: ReturnType<typeof setTimeout> }>();
+
+function startTyping(chat_id: string): void {
+  stopTyping(chat_id);
+  void bot.api.sendChatAction(chat_id, "typing").catch(() => {});
+  const interval = setInterval(() => {
+    void bot.api.sendChatAction(chat_id, "typing").catch(() => {});
+  }, TYPING_INTERVAL_MS);
+  const deadline = setTimeout(() => {
+    stopTyping(chat_id);
+  }, TYPING_MAX_MS);
+  typingTimers.set(chat_id, { interval, deadline });
+}
+
+function stopTyping(chat_id: string): void {
+  const t = typingTimers.get(chat_id);
+  if (!t) return;
+  clearInterval(t.interval);
+  clearTimeout(t.deadline);
+  typingTimers.delete(chat_id);
+}
+
+// [PATCH-M] Inline-ack — if Claude doesn't call reply() within
+// INLINE_ACK_DELAY_MS after a batch flushes, plugin sends a fire-and-forget
+// "still working" message to Telegram so the user knows the bot is alive
+// during long agent turns. Single-fire per batch; cancelled by reply tool.
+const INLINE_ACK_DELAY_MS = (Number(process.env.TELEGRAM_INLINE_ACK_SEC) || 60) * 1000;
+const INLINE_ACK_TEXT =
+  "\ud83d\udc40 Still working on your previous message \u2014 your new one is queued and I'll reply as soon as the current task finishes.";
+const inlineAckTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function armInlineAck(chat_id: string): void {
+  cancelInlineAck(chat_id);
+  inlineAckTimers.set(
+    chat_id,
+    setTimeout(async () => {
+      inlineAckTimers.delete(chat_id);
+      // [PATCH-N] Track auto-ack in messageStore so get_history sees it.
+      // Without this, the agent has no record that the daemon sent a
+      // "still working" placeholder — causing screenshot-required diagnostics.
+      try {
+        const sent = await bot.api.sendMessage(chat_id, INLINE_ACK_TEXT);
+        trackMessage(chat_id, sent.message_id, {
+          sender: botUsername ?? "bot",
+          text: INLINE_ACK_TEXT.slice(0, 200),
+          ts: Date.now(),
+        });
+        messageStore.store({
+          message_id: sent.message_id,
+          chat_id,
+          username: botUsername ?? "bot",
+          text: `[AUTO-ACK] ${INLINE_ACK_TEXT}`,
+          date: Math.floor(Date.now() / 1000),
+          is_outgoing: true,
+        });
+      } catch {}
+    }, INLINE_ACK_DELAY_MS),
+  );
+}
+
+function cancelInlineAck(chat_id: string): void {
+  const t = inlineAckTimers.get(chat_id);
+  if (t) {
+    clearTimeout(t);
+    inlineAckTimers.delete(chat_id);
+  }
+}
+
 // ── Post-gate delivery: download media, build context, add to batch ──
 
 async function deliverMessage(
@@ -2986,8 +3065,8 @@ async function deliverMessage(
   const chat_id = String(ctx.chat!.id);
   const msgId = ctx.message?.message_id;
 
-  // Typing indicator — signals "processing" until we reply (or ~5s elapses).
-  void bot.api.sendChatAction(chat_id, "typing").catch(() => {});
+  // [PATCH-D] Persistent typing indicator (loops until reply or 90s timeout).
+  startTyping(chat_id);
 
   // Ack reaction — only for single messages (not during a burst).
   // During batching, skip individual ack reactions to avoid spamming.
