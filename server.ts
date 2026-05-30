@@ -3014,30 +3014,74 @@ const INLINE_ACK_TEXT =
   "\ud83d\udc40 Still working on your previous message \u2014 your new one is queued and I'll reply as soon as the current task finishes.";
 const inlineAckTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+const INLINE_ACK_EDIT_MS = (Number(process.env.TELEGRAM_INLINE_ACK_EDIT_SEC) || 15) * 1000;
+const INLINE_ACK_MAX_MS = (Number(process.env.TELEGRAM_INLINE_ACK_MAX_SEC) || 1800) * 1000;
+const inlineAckLive = new Map<string, { interval: ReturnType<typeof setInterval>; deadline: ReturnType<typeof setTimeout>; message_id: number; last: string }>();
+
+// [PATCH-O] Mirror this channel's own tmux pane ($TMUX_PANE) status line
+// VERBATIM — no field parsing. Locate the bottom-most Claude-TUI status line
+// (spinner glyph / timed "(Xs ·" / "Running N") and return it as-is. The
+// permission/idle status bar ("esc to interrupt") is intentionally NOT matched
+// so the scan finds the real spinner line just above it.
+function inlineAckLine(): string | null {
+  const pane = process.env.TMUX_PANE;
+  if (!pane) return null;
+  let lines: string[];
+  try {
+    const r = Bun.spawnSync(["tmux", "capture-pane", "-t", pane, "-p", "-S", "-40"]);
+    lines = r.stdout.toString().split("\n").filter((l) => l.trim().length > 0);
+  } catch {
+    return null;
+  }
+  const bottom = lines.slice(-25);
+  const marker = /[✶✻✳✽✢✷✸✹✺⋆]\s+\S|\(\d+m?\s*\d*s\s*·|Running \d+ (?:bash|tool)/i;
+  for (let i = bottom.length - 1; i >= 0; i--) {
+    if (marker.test(bottom[i])) {
+      return bottom[i].trim().replace(/\s+/g, " ").slice(0, 200);
+    }
+  }
+  return null;
+}
+
 function armInlineAck(chat_id: string): void {
   cancelInlineAck(chat_id);
   inlineAckTimers.set(
     chat_id,
     setTimeout(async () => {
       inlineAckTimers.delete(chat_id);
-      // [PATCH-N] Track auto-ack in messageStore so get_history sees it.
-      // Without this, the agent has no record that the daemon sent a
-      // "still working" placeholder — causing screenshot-required diagnostics.
+      const line = inlineAckLine();
+      const text = line ? `🧠 ${line}` : INLINE_ACK_TEXT;
       try {
-        const sent = await bot.api.sendMessage(chat_id, INLINE_ACK_TEXT);
+        const sent = await bot.api.sendMessage(chat_id, text);
         trackMessage(chat_id, sent.message_id, {
           sender: botUsername ?? "bot",
-          text: INLINE_ACK_TEXT.slice(0, 200),
+          text: text.slice(0, 200),
           ts: Date.now(),
         });
         messageStore.store({
           message_id: sent.message_id,
           chat_id,
           username: botUsername ?? "bot",
-          text: `[AUTO-ACK] ${INLINE_ACK_TEXT}`,
+          text: `[AUTO-ACK] ${text}`,
           date: Math.floor(Date.now() / 1000),
           is_outgoing: true,
         });
+        const live = {
+          message_id: sent.message_id,
+          last: text,
+          interval: setInterval(async () => {
+            const l2 = inlineAckLine();
+            if (!l2) return;
+            const nt = `🧠 ${l2}`;
+            const cur = inlineAckLive.get(chat_id);
+            if (cur && nt !== cur.last) {
+              cur.last = nt;
+              await bot.api.editMessageText(chat_id, sent.message_id, nt).catch(() => {});
+            }
+          }, INLINE_ACK_EDIT_MS),
+          deadline: setTimeout(() => cancelInlineAck(chat_id), INLINE_ACK_MAX_MS),
+        };
+        inlineAckLive.set(chat_id, live);
       } catch {}
     }, INLINE_ACK_DELAY_MS),
   );
@@ -3048,6 +3092,18 @@ function cancelInlineAck(chat_id: string): void {
   if (t) {
     clearTimeout(t);
     inlineAckTimers.delete(chat_id);
+  }
+  const live = inlineAckLive.get(chat_id);
+  if (live) {
+    clearInterval(live.interval);
+    clearTimeout(live.deadline);
+    inlineAckLive.delete(chat_id);
+    const mid = live.message_id;
+    const prev = live.last;
+    setTimeout(async () => {
+      const l = inlineAckLine();
+      if (l && `🧠 ${l}` !== prev) await bot.api.editMessageText(chat_id, mid, `🧠 ${l}`).catch(() => {});
+    }, 2000);
   }
 }
 
